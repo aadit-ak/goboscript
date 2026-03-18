@@ -83,6 +83,8 @@ pub fn frontend() -> ExitCode {
                     high_quality_pen: high_quality_pen.then_some(true),
                     stage_width,
                     stage_height,
+                    current_costumes: None,
+                    variable_names: None,
                 },
             ) {
                 Err(NewError::AnyhowError(err)) => {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{
     Deserialize,
     Serialize,
@@ -31,4 +33,12 @@ pub struct Config {
     pub stage_width: Option<u64>,
     #[serde(default)]
     pub stage_height: Option<u64>,
+    /// Per-sprite initial costume index (sprite name → costume index).
+    /// Only includes sprites with non-zero currentCostume.
+    #[serde(default)]
+    pub current_costumes: Option<HashMap<String, u64>>,
+    /// Mapping from goboscript identifier → original Scratch variable/list name.
+    /// Used to preserve user-friendly display names (e.g., "health" → "HEALTH").
+    #[serde(default)]
+    pub variable_names: Option<HashMap<String, String>>,
 }

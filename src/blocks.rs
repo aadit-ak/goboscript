@@ -858,6 +858,31 @@ impl Block {
         }
     }
 
+    pub fn is_pen(&self) -> bool {
+        matches!(
+            self,
+            Self::EraseAll
+                | Self::Stamp
+                | Self::PenDown
+                | Self::PenUp
+                | Self::SetPenColor
+                | Self::ChangePenSize
+                | Self::SetPenSize
+                | Self::SetPenHue
+                | Self::SetPenSaturation
+                | Self::SetPenBrightness
+                | Self::SetPenTransparency
+                | Self::ChangePenHue
+                | Self::ChangePenSaturation
+                | Self::ChangePenBrightness
+                | Self::ChangePenTransparency
+        )
+    }
+
+    pub fn is_music(&self) -> bool {
+        matches!(self, Self::Rest | Self::SetTempo | Self::ChangeTempo)
+    }
+
     pub fn args(&self) -> &'static [&'static str] {
         match self {
             Self::Move => &["STEPS"],

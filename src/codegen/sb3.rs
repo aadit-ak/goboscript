@@ -53,9 +53,149 @@ use crate::{
 
 const STAGE_NAME: &str = "Stage";
 
+fn stmts_use_extension(stmts: &[Stmt], check: fn(&Block) -> bool) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Block { block, .. } => check(block),
+        Stmt::Repeat { body, .. }
+        | Stmt::Forever { body, .. }
+        | Stmt::Until { body, .. } => stmts_use_extension(body, check),
+        Stmt::Branch {
+            if_body, else_body, ..
+        } => stmts_use_extension(if_body, check) || stmts_use_extension(else_body, check),
+        _ => false,
+    })
+}
+
+fn sprite_uses_extension(sprite: &Sprite, check: fn(&Block) -> bool) -> bool {
+    sprite
+        .events
+        .iter()
+        .any(|event| stmts_use_extension(&event.body, check))
+        || sprite
+            .proc_definitions
+            .values()
+            .any(|stmts| stmts_use_extension(stmts, check))
+        || sprite
+            .func_definitions
+            .values()
+            .any(|stmts| stmts_use_extension(stmts, check))
+}
+
+fn project_uses_extension(project: &Project, check: fn(&Block) -> bool) -> bool {
+    sprite_uses_extension(&project.stage, check)
+        || project
+            .sprites
+            .values()
+            .any(|sprite| sprite_uses_extension(sprite, check))
+}
+
 pub const BITMAP_FORMATS: &[&str] = &["png", "bmp", "jpeg", "jpg", "gif"];
 pub const VECTOR_FORMATS: &[&str] = &["svg"];
 pub const SOUND_FORMATS: &[&str] = &["wav", "wave", "mp3"];
+
+/// Extract width and height from a PNG file's IHDR chunk.
+/// PNG layout: 8-byte signature, then IHDR chunk with width at offset 16 and height at offset 20 (big-endian u32).
+fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 24 {
+        return None;
+    }
+    // Verify PNG signature
+    if &data[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+    let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    Some((width, height))
+}
+
+/// Extract width and height from an SVG file by parsing the root element attributes.
+fn svg_dimensions(data: &[u8]) -> Option<(f64, f64)> {
+    let text = str::from_utf8(data).ok()?;
+    // Find the opening <svg tag
+    let svg_start = text.find("<svg")?;
+    let svg_end = text[svg_start..].find('>')? + svg_start;
+    let svg_tag = &text[svg_start..=svg_end];
+    let width = extract_svg_attr(svg_tag, "width")?;
+    let height = extract_svg_attr(svg_tag, "height")?;
+    Some((width, height))
+}
+
+/// Extract a numeric attribute value from an SVG tag string.
+fn extract_svg_attr(tag: &str, attr_name: &str) -> Option<f64> {
+    // Match `attr_name="value"` or `attr_name='value'` — skip namespaced attrs like xmlns:width
+    let mut search_from = 0;
+    loop {
+        let attr_pos = tag[search_from..].find(attr_name)?;
+        let abs_pos = search_from + attr_pos;
+        // Ensure it's not part of a longer attribute name (e.g., "data-width")
+        if abs_pos > 0 {
+            let prev = tag.as_bytes()[abs_pos - 1];
+            if prev != b' ' && prev != b'\t' && prev != b'\n' && prev != b'\r' {
+                search_from = abs_pos + attr_name.len();
+                continue;
+            }
+        }
+        let after_name = &tag[abs_pos + attr_name.len()..];
+        let after_name = after_name.trim_start();
+        if !after_name.starts_with('=') {
+            search_from = abs_pos + attr_name.len();
+            continue;
+        }
+        let after_eq = after_name[1..].trim_start();
+        let (quote, rest) = if after_eq.starts_with('"') {
+            ('"', &after_eq[1..])
+        } else if after_eq.starts_with('\'') {
+            ('\'', &after_eq[1..])
+        } else {
+            search_from = abs_pos + attr_name.len();
+            continue;
+        };
+        let end = rest.find(quote)?;
+        let value_str = &rest[..end];
+        // Strip units like "px", "pt", etc.
+        let numeric: String = value_str
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .collect();
+        return numeric.parse::<f64>().ok();
+    }
+}
+
+/// Extract explicit rotation center from SVG data attributes set by sb2gs.
+/// Looks for `data-rotation-center-x` and `data-rotation-center-y` on the root `<svg>` element.
+fn svg_rotation_center_attrs(data: &[u8]) -> Option<(f64, f64)> {
+    let text = str::from_utf8(data).ok()?;
+    let svg_start = text.find("<svg")?;
+    let svg_end = text[svg_start..].find('>')? + svg_start;
+    let svg_tag = &text[svg_start..=svg_end];
+    let cx = extract_svg_attr(svg_tag, "data-rotation-center-x")?;
+    let cy = extract_svg_attr(svg_tag, "data-rotation-center-y")?;
+    Some((cx, cy))
+}
+
+/// Compute rotation center (cx, cy) from asset file bytes and format.
+/// For SVGs, first checks for explicit data attributes (set by sb2gs), then falls back to width/2, height/2.
+/// For bitmaps, returns (width/2, height/2) in pixel coordinates.
+/// Note: rotationCenterX/Y in project.json uses pixel coordinates, NOT Scratch units.
+/// bitmapResolution only affects rendering scale, not rotation center coordinates.
+fn compute_rotation_center(data: &[u8], extension: &str, _bitmap_resolution: u64) -> Option<(f64, f64)> {
+    if extension == "svg" {
+        // Prefer explicit rotation center data attributes from sb2gs
+        if let Some(rc) = svg_rotation_center_attrs(data) {
+            return Some(rc);
+        }
+        // Fall back to SVG dimensions center (correct for unmodified SVGs)
+        let (w, h) = svg_dimensions(data)?;
+        Some((w / 2.0, h / 2.0))
+    } else if extension == "png" {
+        let (w, h) = png_dimensions(data)?;
+        Some((w as f64 / 2.0, h as f64 / 2.0))
+    } else {
+        // For other bitmap formats, we can't easily parse dimensions without a library.
+        // Return None and let Scratch use its defaults.
+        None
+    }
+}
 
 #[derive(Debug, Copy, Clone)]
 pub struct S<'a> {
@@ -333,6 +473,7 @@ where T: Write + Seek
     pub node_comma: bool,
     pub inputs_comma: bool,
     pub costumes: FxHashMap<SmolStr, SmolStr>,
+    pub costume_dimensions: FxHashMap<SmolStr, (f64, f64)>,
     pub srcpkg_hash: Option<String>,
     pub srcpkg: Option<Vec<u8>>,
     pub block_count: usize,
@@ -360,6 +501,7 @@ where T: Write + Seek
             node_comma: false,
             inputs_comma: false,
             costumes: FxHashMap::default(),
+            costume_dimensions: FxHashMap::default(),
             srcpkg_hash: None,
             srcpkg: None,
             block_count: 0,
@@ -487,7 +629,23 @@ where T: Write + Seek
         }
         write!(self, "]")?; // targets
         write!(self, r#","monitors":[]"#)?;
-        write!(self, r#","extensions":[]"#)?;
+        {
+            let mut extensions = Vec::new();
+            if project_uses_extension(project, Block::is_pen) {
+                extensions.push("pen");
+            }
+            if project_uses_extension(project, Block::is_music) {
+                extensions.push("music");
+            }
+            write!(self, r#","extensions":["#)?;
+            for (i, ext) in extensions.iter().enumerate() {
+                if i > 0 {
+                    write!(self, ",")?;
+                }
+                write!(self, r#""{}""#, ext)?;
+            }
+            write!(self, "]")?;
+        }
         write!(self, r#","meta":{{"#)?;
         write!(self, r#""semver":"3.0.0""#)?;
         write!(self, r#","vm":"0.2.0""#)?;
@@ -773,6 +931,13 @@ where T: Write + Seek
             write!(self, r#","visible":false"#)?;
         }
         write!(self, r#","rotationStyle":"{}""#, sprite.rotation_style)?;
+        // Emit currentCostume if specified in goboscript.toml
+        if let Some(ref current_costumes) = config.current_costumes {
+            let lookup_name = if name == STAGE_NAME { "Stage" } else { name };
+            if let Some(&idx) = current_costumes.get(lookup_name) {
+                write!(self, r#","currentCostume":{}"#, idx)?;
+            }
+        }
         write!(self, "}}")?; // sprite
         Ok(())
     }
@@ -994,33 +1159,39 @@ where T: Write + Seek
         d: D,
     ) -> io::Result<()> {
         let path = input.join(&*costume.path);
-        let hash = self
-            .costumes
-            .get(&costume.path)
-            .cloned()
-            .map(Ok::<_, io::Error>)
-            .unwrap_or_else(|| {
-                let mut fs = fs.borrow_mut();
-                let mut file = match fs.read_file(&path) {
-                    Ok(file) => file,
-                    Err(error) => {
-                        d.report_io_error(
-                            error,
-                            Some("costume files are always relative to the project directory"),
-                            &costume.span,
-                        );
-                        return Ok(Default::default());
-                    }
-                };
-                let mut hasher = Md5::new();
-                io::copy(&mut file, &mut hasher)?;
-                let hash: SmolStr = format!("{:x}", hasher.finalize()).into();
-                self.costumes.insert(costume.path.clone(), hash.clone());
-                Ok(hash)
-            })?;
         let (_, extension) = costume.path.rsplit_once('.').unwrap_or_default();
         let extension = extension.to_lowercase();
         let extension = extension.as_str();
+        // Read file bytes for hashing and dimension extraction
+        let (hash, rotation_center) = if let Some(cached_hash) = self.costumes.get(&costume.path) {
+            let cached_dims = self.costume_dimensions.get(&costume.path).cloned();
+            (cached_hash.clone(), cached_dims)
+        } else {
+            let mut fs_ref = fs.borrow_mut();
+            let mut file = match fs_ref.read_file(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    d.report_io_error(
+                        error,
+                        Some("costume files are always relative to the project directory"),
+                        &costume.span,
+                    );
+                    return Ok(());
+                }
+            };
+            let mut data = Vec::new();
+            io::Read::read_to_end(&mut file, &mut data)?;
+            let mut hasher = Md5::new();
+            hasher.update(&data);
+            let hash: SmolStr = format!("{:x}", hasher.finalize()).into();
+            self.costumes.insert(costume.path.clone(), hash.clone());
+            let bitmap_res = config.bitmap_resolution.unwrap_or(1);
+            let dims = compute_rotation_center(&data, extension, bitmap_res);
+            if let Some(d) = dims {
+                self.costume_dimensions.insert(costume.path.clone(), d);
+            }
+            (hash, dims)
+        };
         if !(BITMAP_FORMATS.contains(&extension) || VECTOR_FORMATS.contains(&extension)) {
             d.report(
                 DiagnosticKind::InvalidCostumeFormat {
@@ -1029,7 +1200,7 @@ where T: Write + Seek
                 &costume.span,
             );
         }
-        self.costume_entry(config, &costume.name, &hash, extension)
+        self.costume_entry(config, &costume.name, &hash, extension, rotation_center)
     }
 
     pub fn costume_entry(
@@ -1038,6 +1209,7 @@ where T: Write + Seek
         name: &str,
         hash: &str,
         extension: &str,
+        rotation_center: Option<(f64, f64)>,
     ) -> io::Result<()> {
         write!(self, "{{")?;
         write!(self, r#""name":{}"#, json!(name))?;
@@ -1051,6 +1223,10 @@ where T: Write + Seek
         }
         write!(self, r#","dataFormat":"{extension}""#)?;
         write!(self, r#","md5ext":"{hash}.{extension}""#)?;
+        if let Some((cx, cy)) = rotation_center {
+            write!(self, r#","rotationCenterX":{}"#, json!(cx))?;
+            write!(self, r#","rotationCenterY":{}"#, json!(cy))?;
+        }
         write!(self, "}}") // costume
     }
 
